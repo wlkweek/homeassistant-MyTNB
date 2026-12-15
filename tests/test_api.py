@@ -81,8 +81,9 @@ async def test_get_data_cold_start_logs_in_and_parses(client, fake_tnb):
     assert data.usage[-1].start == datetime(2026, 7, 12, 23, 30, tzinfo=api.TIMEZONE)
     assert len(data.cost) == 1
     assert data.cost[0].value == 26.42
-    # each timeseries request must have been armed by a commodity page visit
-    assert fake_tnb.commodity_visits == ["usage", "cost"]
+    # login enters via the usage page; then each timeseries request must
+    # have been armed by a commodity page visit
+    assert fake_tnb.commodity_visits == ["usage", "usage", "cost"]
 
 
 async def test_timeseries_redirect_json_is_retried(client, fake_tnb):
@@ -97,7 +98,7 @@ async def test_timeseries_redirect_json_is_retried(client, fake_tnb):
     assert len(data.usage) == 1
     assert len(data.cost) == 1
     assert fake_tnb.login_count == 1  # retried without a full re-login
-    assert fake_tnb.commodity_visits == ["usage", "usage", "cost"]
+    assert fake_tnb.commodity_visits == ["usage", "usage", "usage", "cost"]
 
 
 async def test_expired_session_triggers_relogin(client, fake_tnb, monkeypatch):
@@ -199,5 +200,30 @@ async def test_stale_session_logs_in_before_fetching(client, fake_tnb, monkeypat
     await client.async_get_data(START, END)
 
     assert fake_tnb.login_count == 2
-    assert fake_tnb.commodity_visits == ["usage", "cost", "usage", "cost"]
+    assert fake_tnb.commodity_visits == ["usage", "usage", "cost"] * 2
 
+
+
+async def test_cold_dashboard_500_is_avoided(client, fake_tnb):
+    """TNB answers a cold /dashboard with 500; login must enter via a
+    commodity page first instead of failing (regression, Dec 2026)."""
+    assert fake_tnb.cold_dashboard_fails
+    assert await client.async_authenticate() == SDPUDCID
+    assert fake_tnb.commodity_visits[0] == "usage"
+
+
+async def test_sdpudcid_taken_from_entry_page_redirect(client, fake_tnb):
+    """When the entry page redirects to the dashboard, its body is used."""
+    fake_tnb.entry_body = DASHBOARD_PAGE
+    fake_tnb.dashboard_bodies = ["<html>should not be needed</html>"]
+    assert await client.async_authenticate() == SDPUDCID
+
+
+async def test_dashboard_500_persisting_is_connection_error(client, fake_tnb, monkeypatch):
+    """A 5xx that never clears is a server failure, not a credentials problem."""
+    monkeypatch.setattr(api, "_SESSION_LAG_RETRIES", 2)
+    fake_tnb.entry_warms = False  # dashboard stays cold
+
+    with pytest.raises(api.MyTNBConnectionError):
+        await client.async_authenticate()
+    assert fake_tnb.commodity_visits == ["usage", "usage"]  # retried

@@ -56,6 +56,13 @@ class FakeTNB:
         self.timeseries: dict[str, list[dict | int]] = {}
         self.login_count = 0
         self.commodity_visits: list[str] = []
+        # Like the live portal: /dashboard answers 500 until a commodity
+        # page has been loaded in the current session.
+        self.cold_dashboard_fails = True
+        self._warmed = False
+        self.entry_warms = True
+        # what the entry (usage) page returns once it has redirected
+        self.entry_body = ""
 
         self.app = web.Application()
         self.app.router.add_post("/api/sitecore/Account/Login", self._login)
@@ -71,6 +78,7 @@ class FakeTNB:
 
     async def _login(self, request: web.Request) -> web.Response:
         self.login_count += 1
+        self._warmed = False
         return web.Response(text=self.login_body, content_type="text/html")
 
     async def _sso(self, request: web.Request) -> web.Response:
@@ -80,11 +88,15 @@ class FakeTNB:
         return web.Response(text="")
 
     async def _dashboard(self, request: web.Request) -> web.Response:
+        if self.cold_dashboard_fails and not self._warmed:
+            return web.Response(status=500, text="Internal Server Error")
         return web.Response(text=self._pop(self.dashboard_bodies), content_type="text/html")
 
     async def _commodity(self, request: web.Request) -> web.Response:
         self.commodity_visits.append(request.match_info["metric"])
-        return web.Response(text="", content_type="text/html")
+        if self.entry_warms:
+            self._warmed = True
+        return web.Response(text=self.entry_body, content_type="text/html")
 
     async def _timeseries(self, request: web.Request) -> web.Response:
         metric = request.query.get("metric", "")
@@ -126,5 +138,6 @@ def client(session, fake_tnb, monkeypatch):
     monkeypatch.setattr(api, "_ACCOUNT_BASE", base)
     monkeypatch.setattr(api, "_SMARTLIVING_BASE", base)
     monkeypatch.setattr(api, "_DASHBOARD_URL", f"{base}/dashboard")
+    monkeypatch.setattr(api, "_ENTRY_URL", f"{base}/commodity/electric/usage")
     monkeypatch.setattr(api, "_TIMESERIES_URL", f"{base}/my_energy_request/timeseries")
     return api.MyTNBClient(session, "user@example.com", "secret", SMARTMETER_URL)

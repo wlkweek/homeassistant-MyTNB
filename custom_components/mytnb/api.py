@@ -13,6 +13,9 @@ would issue them, and has two quirks this client hides from callers:
   so requests made right after login can transiently get the same
   login-redirect response. Such responses are retried before being
   treated as an expired session.
+* The first smartliving page of a session must not be ``/dashboard``: a
+  cold dashboard request answers HTTP 500. Login enters through a
+  commodity page, as a browser does, which redirects to the dashboard.
 """
 
 from __future__ import annotations
@@ -37,6 +40,9 @@ _SSO_URL = "https://myaccount.mytnb.com.my/SSO/SSOHandler"
 _ACCOUNT_BASE = "https://myaccount.mytnb.com.my"
 _SMARTLIVING_BASE = "https://smartliving.myaccount.mytnb.com.my"
 _DASHBOARD_URL = f"{_SMARTLIVING_BASE}/dashboard"
+# A cold /dashboard request answers HTTP 500; entering through this page
+# (as a browser does) sets up the smartliving session first.
+_ENTRY_URL = f"{_SMARTLIVING_BASE}/commodity/electric/usage"
 _TIMESERIES_URL = f"{_SMARTLIVING_BASE}/my_energy_request/timeseries"
 
 _USER_AGENT = (
@@ -231,30 +237,56 @@ class MyTNBClient:
         self._last_login = time.monotonic()
         _LOGGER.debug("Login flow completed; sdpudcid=%s", self.sdpudcid)
 
-    async def _fetch_sdpudcid(self) -> str:
-        """Load the smartliving dashboard and extract the meter id."""
-        for attempt in range(_SESSION_LAG_RETRIES):
-            try:
-                async with self._session.get(_DASHBOARD_URL, headers=_HTML_HEADERS) as response:
-                    if response.status in (401, 403):
-                        # The WAF can reject a request while a fresh session
-                        # is still propagating, same as the redirect loop
-                        # below; retry before treating it as a dead session.
-                        if attempt == _SESSION_LAG_RETRIES - 1:
-                            raise MyTNBAuthError(
-                                f"Dashboard request rejected with status {response.status}"
-                            )
-                        text = ""
-                    else:
-                        response.raise_for_status()
-                        text = await response.text()
-            except aiohttp.TooManyRedirects:
-                # A login redirect loop happens both for dead sessions and
-                # transiently while a fresh session propagates; retry.
-                text = ""
-            except aiohttp.ClientError as err:
-                raise MyTNBConnectionError(f"Dashboard request failed: {err}") from err
+    async def _get_smartliving_page(self, url: str, name: str, last_attempt: bool) -> str:
+        """GET a smartliving HTML page during login; "" means retry.
 
+        401/403, redirect loops and 5xx are all seen transiently while a
+        fresh session propagates, so they only become errors on the last
+        attempt.
+        """
+        try:
+            async with self._session.get(url, headers=_HTML_HEADERS) as response:
+                if response.status in (401, 403):
+                    if last_attempt:
+                        raise MyTNBAuthError(
+                            f"{name} request rejected with status {response.status}"
+                        )
+                    return ""
+                if response.status >= 500:
+                    if last_attempt:
+                        raise MyTNBConnectionError(
+                            f"{name} request failed with status {response.status}"
+                        )
+                    return ""
+                response.raise_for_status()
+                return await response.text()
+        except aiohttp.TooManyRedirects:
+            # A login redirect loop happens both for dead sessions and
+            # transiently while a fresh session propagates; retry.
+            return ""
+        except aiohttp.ClientError as err:
+            raise MyTNBConnectionError(f"{name} request failed: {err}") from err
+
+    async def _fetch_sdpudcid(self) -> str:
+        """Load the smartliving dashboard and extract the meter id.
+
+        TNB answers a cold ``/dashboard`` request (the first smartliving
+        page of a new session) with HTTP 500. A browser never does that: it
+        lands on a commodity page, which sets up the smartliving session and
+        redirects to the dashboard. So the usage page is loaded first, and
+        its (redirected) body is checked for the meter id before falling
+        back to ``/dashboard``.
+        """
+        for attempt in range(_SESSION_LAG_RETRIES):
+            last_attempt = attempt == _SESSION_LAG_RETRIES - 1
+
+            text = await self._get_smartliving_page(
+                _ENTRY_URL, "Smartliving entry page", last_attempt
+            )
+            if match := _SDPUDCID_RE.search(text):
+                return match.group(1)
+
+            text = await self._get_smartliving_page(_DASHBOARD_URL, "Dashboard", last_attempt)
             if match := _SDPUDCID_RE.search(text):
                 return match.group(1)
 
