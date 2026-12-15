@@ -317,7 +317,22 @@ class MyTNBClient:
             return None
 
         action, fields = handoff
-        _LOGGER.debug("Submitting smartliving hand-off form (fields: %s)", sorted(fields))
+        _LOGGER.debug(
+            "Submitting smartliving hand-off form to %s (field lengths: %s, CA_NO=%r)",
+            action,
+            {k: len(v) for k, v in fields.items()},
+            fields.get("CA_NO"),
+        )
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            for m in re.finditer(r"(?is)<form\b[^>]*>.*?</form>", smartmeter_html):
+                _LOGGER.debug(
+                    "Smartmeter page form (token values masked): %s",
+                    re.sub(
+                        r'value="([^"]{16,})"',
+                        lambda v: f'value="<{len(v.group(1))} chars>"',
+                        m.group(0),
+                    )[:600],
+                )
         headers = {
             **_HTML_HEADERS,
             "Origin": _ACCOUNT_BASE,
