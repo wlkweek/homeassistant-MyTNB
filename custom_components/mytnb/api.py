@@ -316,13 +316,17 @@ class MyTNBClient:
         }
         try:
             async with self._session.post(action, data=fields, headers=headers) as response:
+                self._log_hops("Hand-off", response)
                 if response.status in (401, 403):
                     raise MyTNBAuthError(
                         f"Smartliving hand-off rejected with status {response.status}"
                     )
                 if response.status >= 500:
+                    body = (await response.text(errors="replace"))[:500]
+                    _LOGGER.debug("Hand-off error body: %r", body)
                     raise MyTNBConnectionError(
-                        f"Smartliving hand-off failed with status {response.status}"
+                        f"Smartliving hand-off failed with status {response.status} "
+                        f"at {response.url.path}"
                     )
                 response.raise_for_status()
                 text = await response.text()
@@ -334,6 +338,31 @@ class MyTNBClient:
         if match := _SDPUDCID_RE.search(text):
             return match.group(1)
         return None
+
+    def _log_hops(self, name: str, response: aiohttp.ClientResponse) -> None:
+        """Debug-log each redirect hop: status, URL path and cookie *names*.
+
+        Values are never logged; they are session secrets.
+        """
+        if not _LOGGER.isEnabledFor(logging.DEBUG):
+            return
+        for hop in (*response.history, response):
+            set_cookies = [
+                c.split("=", 1)[0].strip() for c in hop.headers.getall("Set-Cookie", [])
+            ]
+            _LOGGER.debug(
+                "%s hop: %s %s%s -> %s (Set-Cookie names: %s)",
+                name,
+                hop.method,
+                hop.url.host,
+                hop.url.path,
+                hop.status,
+                set_cookies,
+            )
+        jar = [f"{c['domain'] or '?'}:{c.key}" for c in self._session.cookie_jar]
+        _LOGGER.debug("%s: cookie jar now holds %s", name, jar)
+        if response.status >= 500:
+            _LOGGER.debug("%s: response headers %s", name, dict(response.headers))
 
     async def _get_smartliving_page(self, url: str, name: str, last_attempt: bool) -> str:
         """GET a smartliving HTML page during login; "" means retry.
