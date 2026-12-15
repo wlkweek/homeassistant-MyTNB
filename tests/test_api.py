@@ -240,3 +240,16 @@ def test_find_handoff_form_ignores_other_forms():
     action, fields = api.find_handoff_form(good, "https://myaccount.mytnb.com.my/x")
     assert action == "https://smartliving.myaccount.mytnb.com.my/login?renew"
     assert fields == {"USERTOKEN": "t", "CA_NO": "1"}
+
+
+async def test_handoff_500_is_retried(client, fake_tnb):
+    """A transient 500 on the hand-off POST is retried, not fatal."""
+    fake_tnb.handoff_failures = [500, 500]
+    assert await client.async_authenticate() == SDPUDCID
+    assert len(fake_tnb.handoff_posts) == 3
+
+
+async def test_handoff_500_persisting_is_connection_error(client, fake_tnb):
+    fake_tnb.handoff_failures = [500] * 10
+    with pytest.raises(api.MyTNBConnectionError):
+        await client.async_authenticate()

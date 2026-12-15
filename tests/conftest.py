@@ -57,6 +57,8 @@ class FakeTNB:
         self.login_count = 0
         self.commodity_visits: list[str] = []
         self.handoff_posts: list[dict[str, str]] = []
+        # statuses to answer hand-off POSTs with before succeeding
+        self.handoff_failures: list[int] = []
         # Like the live portal: every smartliving page answers 500 until the
         # smart meter page's hand-off form has been POSTed to /login.
         self.handoff_required = True
@@ -101,6 +103,8 @@ class FakeTNB:
 
     async def _handoff(self, request: web.Request) -> web.Response:
         self.handoff_posts.append(dict(await request.post()))
+        if self.handoff_failures:
+            return web.Response(status=self.handoff_failures.pop(0), text="<p>Oops</p>")
         self._handed_off = True
         raise web.HTTPFound("/dashboard")
 
@@ -129,6 +133,7 @@ class FakeTNB:
 def fast_retries(monkeypatch):
     """Make session-lag retries instant so tests don't sleep."""
     monkeypatch.setattr(api, "_SESSION_LAG_DELAY", 0)
+    monkeypatch.setattr(api, "_HANDOFF_DELAY", 0)
 
 
 @pytest.fixture

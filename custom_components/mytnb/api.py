@@ -84,6 +84,16 @@ _SESSION_LAG_RETRIES = 4
 _SESSION_LAG_DELAY = 3.0
 
 
+# Pause between loading the smart meter page and posting its hand-off form.
+_HANDOFF_DELAY = 1.5
+
+
+def _page_text(html: str) -> str:
+    """Collapse an HTML page to its visible text, for debug logs."""
+    html = re.sub(r"(?is)<(script|style|head)\b.*?</\1>", " ", html)
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html)).strip()
+
+
 def _retry_delay(attempt: int) -> float:
     """Return the backoff before retry ``attempt`` (0-based)."""
     return _SESSION_LAG_DELAY * (2**attempt)
@@ -313,27 +323,47 @@ class MyTNBClient:
             "Origin": _ACCOUNT_BASE,
             "Referer": referer,
             "Content-Type": "application/x-www-form-urlencoded",
+            "Cache-Control": "max-age=0",
+            "Upgrade-Insecure-Requests": "1",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "same-site",
+            "Sec-Fetch-User": "?1",
         }
-        try:
-            async with self._session.post(action, data=fields, headers=headers) as response:
-                self._log_hops("Hand-off", response)
-                if response.status in (401, 403):
-                    raise MyTNBAuthError(
-                        f"Smartliving hand-off rejected with status {response.status}"
-                    )
-                if response.status >= 500:
-                    body = (await response.text(errors="replace"))[:500]
-                    _LOGGER.debug("Hand-off error body: %r", body)
-                    raise MyTNBConnectionError(
-                        f"Smartliving hand-off failed with status {response.status} "
-                        f"at {response.url.path}"
-                    )
-                response.raise_for_status()
-                text = await response.text()
-        except aiohttp.TooManyRedirects as err:
-            raise MyTNBAuthError("Smartliving hand-off stuck in a redirect loop") from err
-        except aiohttp.ClientError as err:
-            raise MyTNBConnectionError(f"Smartliving hand-off failed: {err}") from err
+        for attempt in range(_SESSION_LAG_RETRIES):
+            last_attempt = attempt == _SESSION_LAG_RETRIES - 1
+            # A browser submits the form about a second after the smart
+            # meter page loads; the token may not be usable before that.
+            await asyncio.sleep(_retry_delay(attempt) if attempt else _HANDOFF_DELAY)
+            try:
+                async with self._session.post(action, data=fields, headers=headers) as response:
+                    self._log_hops("Hand-off", response)
+                    if response.status in (401, 403):
+                        raise MyTNBAuthError(
+                            f"Smartliving hand-off rejected with status {response.status}"
+                        )
+                    if response.status >= 500:
+                        body = await response.text(errors="replace")
+                        _LOGGER.debug(
+                            "Hand-off attempt %d/%d got %s; page text: %r",
+                            attempt + 1,
+                            _SESSION_LAG_RETRIES,
+                            response.status,
+                            _page_text(body)[:800],
+                        )
+                        if last_attempt:
+                            raise MyTNBConnectionError(
+                                f"Smartliving hand-off failed with status {response.status} "
+                                f"at {response.url.path}"
+                            )
+                        continue
+                    response.raise_for_status()
+                    text = await response.text()
+                    break
+            except aiohttp.TooManyRedirects as err:
+                raise MyTNBAuthError("Smartliving hand-off stuck in a redirect loop") from err
+            except aiohttp.ClientError as err:
+                raise MyTNBConnectionError(f"Smartliving hand-off failed: {err}") from err
 
         if match := _SDPUDCID_RE.search(text):
             return match.group(1)
