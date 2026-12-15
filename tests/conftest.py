@@ -69,6 +69,8 @@ class FakeTNB:
         self.app.router.add_post("/api/sitecore/Account/Login", self._login)
         self.app.router.add_post("/SSO/SSOHandler", self._sso)
         self.app.router.add_get("/AccountManagement/SmartMeter/Index/TRIL", self._smartmeter)
+        self.app.router.add_get("/", self._sso)
+        self.app.router.add_get("/AccountManagement/OwnedAccount", self._sso)
         self.app.router.add_post("/login", self._handoff)
         self.app.router.add_get("/dashboard", self._dashboard)
         self.app.router.add_get("/commodity/electric/{metric}", self._commodity)

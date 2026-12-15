@@ -23,6 +23,7 @@ would issue them, and has two quirks this client hides from callers:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -283,6 +284,16 @@ class MyTNBClient:
                     )
                 response.raise_for_status()
 
+            # A browser reaches the smart meter page through the account
+            # pages; load them first in case they finish the session setup.
+            for warm_path in ("/", "/AccountManagement/OwnedAccount"):
+                async with self._session.get(f"{_ACCOUNT_BASE}{warm_path}") as response:
+                    _LOGGER.debug(
+                        "myaccount %s -> %s (landed on %s)",
+                        warm_path,
+                        response.status,
+                        response.url.path,
+                    )
             smartmeter_url = f"{_ACCOUNT_BASE}{self._smartmeter_path}"
             async with self._session.get(smartmeter_url) as response:
                 if response.status != 200:
@@ -322,6 +333,10 @@ class MyTNBClient:
             action,
             {k: len(v) for k, v in fields.items()},
             fields.get("CA_NO"),
+        )
+        _LOGGER.debug(
+            "Hand-off USERTOKEN fingerprint sha256[:10]=%s",
+            hashlib.sha256(fields.get("USERTOKEN", "").encode()).hexdigest()[:10],
         )
         if _LOGGER.isEnabledFor(logging.DEBUG):
             for m in re.finditer(r"(?is)<form\b[^>]*>.*?</form>", smartmeter_html):
