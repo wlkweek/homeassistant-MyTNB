@@ -20,6 +20,7 @@ from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util.unit_conversion import EnergyConverter
 
 from .api import (
     TIMEZONE,
@@ -125,6 +126,11 @@ class MyTNBCoordinator(DataUpdateCoordinator[SmartMeterData]):
             name=f"MyTNB {metric.capitalize()}",
             source=DOMAIN,
             statistic_id=statistic_id,
+            unit_class=(
+                EnergyConverter.UNIT_CLASS
+                if unit == UnitOfEnergy.KILO_WATT_HOUR
+                else None
+            ),
             unit_of_measurement=unit,
         )
         async_add_external_statistics(self.hass, metadata, stats)
