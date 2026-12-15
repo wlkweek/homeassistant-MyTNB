@@ -92,6 +92,8 @@ _SESSION_LAG_DELAY = 3.0
 
 # Pause between loading the smart meter page and posting its hand-off form.
 _HANDOFF_DELAY = 1.5
+# Redirect hops allowed after the hand-off POST before calling it a loop.
+_HANDOFF_MAX_REDIRECTS = 10
 
 
 def _page_text(html: str) -> str:
@@ -415,8 +417,17 @@ class MyTNBClient:
                     text = await response.text()
                     _LOGGER.debug("Hand-off accepted with header set %s", variant)
                     break
-            except aiohttp.TooManyRedirects as err:
-                raise MyTNBAuthError("Smartliving hand-off stuck in a redirect loop") from err
+            except MyTNBAuthError as err:
+                if last_attempt:
+                    raise
+                _LOGGER.debug(
+                    "Hand-off attempt %d/%d with header set %s rejected: %s",
+                    attempt + 1,
+                    _SESSION_LAG_RETRIES,
+                    variant,
+                    err,
+                )
+                continue
             except aiohttp.ClientError as err:
                 raise MyTNBConnectionError(f"Smartliving hand-off failed: {err}") from err
 
@@ -435,8 +446,12 @@ class MyTNBClient:
         with the main session, so the smartliving session is kept.
         """
         if not cookieless:
-            async with self._session.post(action, data=fields, headers=headers) as response:
-                yield response
+            async with self._session.post(
+                action, data=fields, headers=headers, allow_redirects=False
+            ) as first:
+                self._log_hops("Hand-off POST", first)
+                async with self._follow_handoff("Hand-off POST", first) as response:
+                    yield response
             return
         async with aiohttp.ClientSession(
             cookie_jar=aiohttp.DummyCookieJar(), connector_owner=True
@@ -445,14 +460,36 @@ class MyTNBClient:
                 action, data=fields, headers=headers, allow_redirects=False
             ) as first:
                 self._session.cookie_jar.update_cookies(first.cookies, first.url)
-                location = first.headers.get("Location")
-                if first.status in (301, 302, 303, 307, 308) and location:
-                    self._log_hops("Hand-off (cookieless POST)", first)
-                    target = first.url.join(yarl.URL(location))
-                    async with self._session.get(target, headers=_HTML_HEADERS) as response:
-                        yield response
-                    return
-                yield first
+                self._log_hops("Hand-off (cookieless POST)", first)
+                async with self._follow_handoff(
+                    "Hand-off (cookieless POST)", first
+                ) as response:
+                    yield response
+
+    @contextlib.asynccontextmanager
+    async def _follow_handoff(
+        self, name: str, first: aiohttp.ClientResponse
+    ):
+        """Follow the hand-off POST's redirects by hand, logging every hop."""
+        location = first.headers.get("Location")
+        if first.status not in (301, 302, 303, 307, 308) or not location:
+            yield first
+            return
+        url = first.url.join(yarl.URL(location))
+        for hop in range(1, _HANDOFF_MAX_REDIRECTS + 1):
+            async with self._session.get(
+                url, headers=_HTML_HEADERS, allow_redirects=False
+            ) as response:
+                self._log_hops(f"{name} GET hop {hop}", response)
+                next_location = response.headers.get("Location")
+                if response.status in (301, 302, 303, 307, 308) and next_location:
+                    url = response.url.join(yarl.URL(next_location))
+                    continue
+                yield response
+                return
+        raise MyTNBAuthError(
+            f"Smartliving hand-off stuck in a redirect loop at {url.path}"
+        )
 
     def _log_hops(self, name: str, response: aiohttp.ClientResponse) -> None:
         """Debug-log each redirect hop: status, URL path and cookie *names*.
