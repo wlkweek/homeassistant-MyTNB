@@ -56,18 +56,18 @@ class FakeTNB:
         self.timeseries: dict[str, list[dict | int]] = {}
         self.login_count = 0
         self.commodity_visits: list[str] = []
-        # Like the live portal: /dashboard answers 500 until a commodity
-        # page has been loaded in the current session.
-        self.cold_dashboard_fails = True
-        self._warmed = False
-        self.entry_warms = True
-        # what the entry (usage) page returns once it has redirected
-        self.entry_body = ""
+        self.handoff_posts: list[dict[str, str]] = []
+        # Like the live portal: every smartliving page answers 500 until the
+        # smart meter page's hand-off form has been POSTed to /login.
+        self.handoff_required = True
+        self.smartmeter_has_form = True
+        self._handed_off = False
 
         self.app = web.Application()
         self.app.router.add_post("/api/sitecore/Account/Login", self._login)
         self.app.router.add_post("/SSO/SSOHandler", self._sso)
         self.app.router.add_get("/AccountManagement/SmartMeter/Index/TRIL", self._smartmeter)
+        self.app.router.add_post("/login", self._handoff)
         self.app.router.add_get("/dashboard", self._dashboard)
         self.app.router.add_get("/commodity/electric/{metric}", self._commodity)
         self.app.router.add_get("/my_energy_request/timeseries", self._timeseries)
@@ -78,25 +78,44 @@ class FakeTNB:
 
     async def _login(self, request: web.Request) -> web.Response:
         self.login_count += 1
-        self._warmed = False
+        self._handed_off = False
         return web.Response(text=self.login_body, content_type="text/html")
 
     async def _sso(self, request: web.Request) -> web.Response:
         return web.Response(text="")
 
     async def _smartmeter(self, request: web.Request) -> web.Response:
-        return web.Response(text="")
+        if not self.smartmeter_has_form:
+            return web.Response(text="<html>Manage Account</html>", content_type="text/html")
+        # The live page's form action is absolute; keep it that way.
+        action = str(request.url.with_path("/login").with_query("renew"))
+        return web.Response(
+            text=(
+                f'<form id="f" method="post" action="{action}">'
+                '<input type="hidden" name="USERTOKEN" value="tok123" />'
+                '<input type="hidden" name="CA_NO" value="210000000000" />'
+                '<input type="submit" value="Proceed" /></form>'
+            ),
+            content_type="text/html",
+        )
+
+    async def _handoff(self, request: web.Request) -> web.Response:
+        self.handoff_posts.append(dict(await request.post()))
+        self._handed_off = True
+        raise web.HTTPFound("/dashboard")
+
+    def _require_session(self) -> None:
+        if self.handoff_required and not self._handed_off:
+            raise web.HTTPInternalServerError()
 
     async def _dashboard(self, request: web.Request) -> web.Response:
-        if self.cold_dashboard_fails and not self._warmed:
-            return web.Response(status=500, text="Internal Server Error")
+        self._require_session()
         return web.Response(text=self._pop(self.dashboard_bodies), content_type="text/html")
 
     async def _commodity(self, request: web.Request) -> web.Response:
+        self._require_session()
         self.commodity_visits.append(request.match_info["metric"])
-        if self.entry_warms:
-            self._warmed = True
-        return web.Response(text=self.entry_body, content_type="text/html")
+        return web.Response(text="", content_type="text/html")
 
     async def _timeseries(self, request: web.Request) -> web.Response:
         metric = request.query.get("metric", "")

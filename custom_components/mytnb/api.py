@@ -13,9 +13,11 @@ would issue them, and has two quirks this client hides from callers:
   so requests made right after login can transiently get the same
   login-redirect response. Such responses are retried before being
   treated as an expired session.
-* The first smartliving page of a session must not be ``/dashboard``: a
-  cold dashboard request answers HTTP 500. Login enters through a
-  commodity page, as a browser does, which redirects to the dashboard.
+* The smartliving session is created by a hand-off form on the myaccount
+  smart meter page (hidden ``USERTOKEN`` and ``CA_NO`` fields) that a
+  browser POSTs to ``smartliving.../login?renew``. Without that POST every
+  smartliving page answers HTTP 500, so login submits the form the same
+  way and reads the meter id from the dashboard it redirects to.
 """
 
 from __future__ import annotations
@@ -24,6 +26,8 @@ import asyncio
 import logging
 import re
 import time
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlsplit
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -40,8 +44,7 @@ _SSO_URL = "https://myaccount.mytnb.com.my/SSO/SSOHandler"
 _ACCOUNT_BASE = "https://myaccount.mytnb.com.my"
 _SMARTLIVING_BASE = "https://smartliving.myaccount.mytnb.com.my"
 _DASHBOARD_URL = f"{_SMARTLIVING_BASE}/dashboard"
-# A cold /dashboard request answers HTTP 500; entering through this page
-# (as a browser does) sets up the smartliving session first.
+# Fallback page for the meter id; it redirects to the dashboard.
 _ENTRY_URL = f"{_SMARTLIVING_BASE}/commodity/electric/usage"
 _TIMESERIES_URL = f"{_SMARTLIVING_BASE}/my_energy_request/timeseries"
 
@@ -126,6 +129,52 @@ class SmartMeterData:
     cost: list[EnergyPoint]
 
 
+class _FormParser(HTMLParser):
+    """Collect every <form>'s action, method and named input values."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.forms: list[dict[str, Any]] = []
+        self._current: dict[str, Any] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr = {k.lower(): (v or "") for k, v in attrs}
+        if tag == "form":
+            self._current = {
+                "action": attr.get("action", ""),
+                "method": attr.get("method", "get").lower(),
+                "fields": {},
+            }
+            self.forms.append(self._current)
+        elif tag == "input" and self._current is not None and attr.get("name"):
+            if attr.get("type", "text").lower() not in ("submit", "button", "image", "reset"):
+                self._current["fields"][attr["name"]] = attr.get("value", "")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form":
+            self._current = None
+
+
+def find_handoff_form(html: str, page_url: str) -> tuple[str, dict[str, str]] | None:
+    """Return (absolute action, fields) of the smartliving login hand-off form.
+
+    That is the POST form whose action is ``/login`` on the smartliving host.
+    """
+    parser = _FormParser()
+    parser.feed(html)
+    smartliving_host = urlsplit(_SMARTLIVING_BASE).netloc
+    for form in parser.forms:
+        action = urljoin(page_url, form["action"])
+        parts = urlsplit(action)
+        if (
+            form["method"] == "post"
+            and parts.netloc == smartliving_host
+            and parts.path.rstrip("/") == "/login"
+        ):
+            return action, form["fields"]
+    return None
+
+
 def extract_smartmeter_path(smartmeter_url: str) -> str:
     """Extract the smartmeter path from the URL pasted by the user."""
     match = _SMARTMETER_PATH_RE.search(smartmeter_url)
@@ -193,7 +242,7 @@ class MyTNBClient:
                 await self._login()
 
     async def _login(self) -> None:
-        """Login → SSO → smartmeter page → dashboard (sdpudcid)."""
+        """Login → SSO → smartmeter page → smartliving hand-off → dashboard (sdpudcid)."""
         self._authenticated = False
         self.sdpudcid = None
         self._session.cookie_jar.clear()
@@ -224,18 +273,67 @@ class MyTNBClient:
                     )
                 response.raise_for_status()
 
-            async with self._session.get(f"{_ACCOUNT_BASE}{self._smartmeter_path}") as response:
+            smartmeter_url = f"{_ACCOUNT_BASE}{self._smartmeter_path}"
+            async with self._session.get(smartmeter_url) as response:
                 if response.status != 200:
                     raise MyTNBConnectionError(
                         f"Smartmeter page returned status {response.status}"
                     )
+                smartmeter_html = await response.text()
         except aiohttp.ClientError as err:
             raise MyTNBConnectionError(f"Login flow failed: {err}") from err
 
-        self.sdpudcid = await self._fetch_sdpudcid()
+        sdpudcid = await self._submit_handoff(smartmeter_url, smartmeter_html)
+        self.sdpudcid = sdpudcid or await self._fetch_sdpudcid()
         self._authenticated = True
         self._last_login = time.monotonic()
         _LOGGER.debug("Login flow completed; sdpudcid=%s", self.sdpudcid)
+
+    async def _submit_handoff(self, referer: str, smartmeter_html: str) -> str | None:
+        """POST the smart meter page's hand-off form to open a smartliving session.
+
+        Returns the sdpudcid when the redirected landing page carries it.
+        """
+        handoff = find_handoff_form(smartmeter_html, referer)
+        if handoff is None:
+            # The page normally holds this form; without it the session
+            # cannot be opened, which shows up later as smartliving 500s.
+            _LOGGER.warning(
+                "Smartmeter page has no smartliving hand-off form (length=%d); "
+                "check that the configured smart meter URL still opens the "
+                "smart meter page",
+                len(smartmeter_html),
+            )
+            return None
+
+        action, fields = handoff
+        _LOGGER.debug("Submitting smartliving hand-off form (fields: %s)", sorted(fields))
+        headers = {
+            **_HTML_HEADERS,
+            "Origin": _ACCOUNT_BASE,
+            "Referer": referer,
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        try:
+            async with self._session.post(action, data=fields, headers=headers) as response:
+                if response.status in (401, 403):
+                    raise MyTNBAuthError(
+                        f"Smartliving hand-off rejected with status {response.status}"
+                    )
+                if response.status >= 500:
+                    raise MyTNBConnectionError(
+                        f"Smartliving hand-off failed with status {response.status}"
+                    )
+                response.raise_for_status()
+                text = await response.text()
+        except aiohttp.TooManyRedirects as err:
+            raise MyTNBAuthError("Smartliving hand-off stuck in a redirect loop") from err
+        except aiohttp.ClientError as err:
+            raise MyTNBConnectionError(f"Smartliving hand-off failed: {err}") from err
+
+        if match := _SDPUDCID_RE.search(text):
+            return match.group(1)
+        return None
 
     async def _get_smartliving_page(self, url: str, name: str, last_attempt: bool) -> str:
         """GET a smartliving HTML page during login; "" means retry.
@@ -268,14 +366,11 @@ class MyTNBClient:
             raise MyTNBConnectionError(f"{name} request failed: {err}") from err
 
     async def _fetch_sdpudcid(self) -> str:
-        """Load the smartliving dashboard and extract the meter id.
+        """Load the smartliving pages and extract the meter id.
 
-        TNB answers a cold ``/dashboard`` request (the first smartliving
-        page of a new session) with HTTP 500. A browser never does that: it
-        lands on a commodity page, which sets up the smartliving session and
-        redirects to the dashboard. So the usage page is loaded first, and
-        its (redirected) body is checked for the meter id before falling
-        back to ``/dashboard``.
+        Used when the hand-off landing page did not carry the id. The usage
+        page is tried before ``/dashboard`` because it redirects there and
+        is more tolerant of a session that is still propagating.
         """
         for attempt in range(_SESSION_LAG_RETRIES):
             last_attempt = attempt == _SESSION_LAG_RETRIES - 1
