@@ -333,10 +333,7 @@ class MyTNBClient:
                         m.group(0),
                     )[:600],
                 )
-        headers = {
-            **_HTML_HEADERS,
-            "Origin": _ACCOUNT_BASE,
-            "Referer": referer,
+        navigation = {
             "Content-Type": "application/x-www-form-urlencoded",
             "Cache-Control": "max-age=0",
             "Upgrade-Insecure-Requests": "1",
@@ -345,14 +342,32 @@ class MyTNBClient:
             "Sec-Fetch-Site": "same-site",
             "Sec-Fetch-User": "?1",
         }
+        # Header sets to try, most browser-like first. Which one smartliving
+        # accepts is logged, so the list can be trimmed once known.
+        variants: list[tuple[str, dict[str, str]]] = [
+            ("origin-no-referer", {**_HTML_HEADERS, **navigation, "Origin": _ACCOUNT_BASE}),
+            ("origin-referer-root", {
+                **_HTML_HEADERS, **navigation,
+                "Origin": _ACCOUNT_BASE, "Referer": f"{_ACCOUNT_BASE}/",
+            }),
+            ("plain", {
+                "User-Agent": _USER_AGENT,
+                "Accept": _HTML_HEADERS["Accept"],
+                "Content-Type": "application/x-www-form-urlencoded",
+            }),
+            ("origin-full-referer", {
+                **_HTML_HEADERS, **navigation, "Origin": _ACCOUNT_BASE, "Referer": referer,
+            }),
+        ]
         for attempt in range(_SESSION_LAG_RETRIES):
             last_attempt = attempt == _SESSION_LAG_RETRIES - 1
+            variant, headers = variants[attempt % len(variants)]
             # A browser submits the form about a second after the smart
             # meter page loads; the token may not be usable before that.
-            await asyncio.sleep(_retry_delay(attempt) if attempt else _HANDOFF_DELAY)
+            await asyncio.sleep(_HANDOFF_DELAY)
             try:
                 async with self._session.post(action, data=fields, headers=headers) as response:
-                    self._log_hops("Hand-off", response)
+                    self._log_hops(f"Hand-off[{variant}]", response)
                     if response.status in (401, 403):
                         raise MyTNBAuthError(
                             f"Smartliving hand-off rejected with status {response.status}"
@@ -374,6 +389,7 @@ class MyTNBClient:
                         continue
                     response.raise_for_status()
                     text = await response.text()
+                    _LOGGER.debug("Hand-off accepted with header set %s", variant)
                     break
             except aiohttp.TooManyRedirects as err:
                 raise MyTNBAuthError("Smartliving hand-off stuck in a redirect loop") from err
