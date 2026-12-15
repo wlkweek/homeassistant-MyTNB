@@ -56,9 +56,12 @@ _USER_AGENT = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 # The smartliving WAF rejects requests without a browser-like header set.
+# Since December 2026 smartliving also answers every page with HTTP 500
+# ("An Error Has Occurred") when Accept-Language is missing.
 _HTML_HEADERS = {
     "Host": "smartliving.myaccount.mytnb.com.my",
     "Accept-Encoding": "gzip, deflate, br, zstd",
+    "Accept-Language": "en-GB,en;q=0.9",
     "DNT": "1",
     "Connection": "keep-alive",
     "User-Agent": _USER_AGENT,
@@ -370,6 +373,7 @@ class MyTNBClient:
             ("plain", {
                 "User-Agent": _USER_AGENT,
                 "Accept": _HTML_HEADERS["Accept"],
+                "Accept-Language": _HTML_HEADERS["Accept-Language"],
                 "Content-Type": "application/x-www-form-urlencoded",
             }),
             ("origin-full-referer", {

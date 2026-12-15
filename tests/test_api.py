@@ -242,6 +242,15 @@ def test_find_handoff_form_ignores_other_forms():
     assert fields == {"USERTOKEN": "t", "CA_NO": "1"}
 
 
+async def test_handoff_posts_send_accept_language(client, fake_tnb):
+    """smartliving answers HTTP 500 since Dec 2026 without Accept-Language."""
+    fake_tnb.handoff_failures = [500, 500, 500]
+    assert await client.async_authenticate() == SDPUDCID
+    assert fake_tnb.handoff_headers
+    for headers in fake_tnb.handoff_headers:
+        assert headers.get("Accept-Language")
+
+
 async def test_handoff_500_is_retried(client, fake_tnb):
     """A transient 500 on the hand-off POST is retried, not fatal."""
     fake_tnb.handoff_failures = [500, 500]
