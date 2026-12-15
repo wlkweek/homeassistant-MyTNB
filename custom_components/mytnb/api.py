@@ -355,7 +355,12 @@ class MyTNBClient:
                         m.group(0),
                     )[:600],
                 )
-        navigation = {
+        # The POST must carry the myaccount session cookies: without them
+        # smartliving bounces it to www.mytnb.com.my in a redirect loop.
+        # Accepted, it sets e3AuthToken, redirects via /login to /dashboard,
+        # and the dashboard embeds the meter id.
+        headers = {
+            **_HTML_HEADERS,
             "Content-Type": "application/x-www-form-urlencoded",
             "Cache-Control": "max-age=0",
             "Upgrade-Insecure-Requests": "1",
@@ -363,37 +368,17 @@ class MyTNBClient:
             "Sec-Fetch-Mode": "navigate",
             "Sec-Fetch-Site": "same-site",
             "Sec-Fetch-User": "?1",
+            "Origin": _ACCOUNT_BASE,
+            "Referer": f"{_ACCOUNT_BASE}/",
         }
-        # Header sets to try, most browser-like first. Which one smartliving
-        # accepts is logged, so the list can be trimmed once known.
-        variants: list[tuple[str, dict[str, str]]] = [
-            ("origin-no-referer", {**_HTML_HEADERS, **navigation, "Origin": _ACCOUNT_BASE}),
-            ("origin-referer-root", {
-                **_HTML_HEADERS, **navigation,
-                "Origin": _ACCOUNT_BASE, "Referer": f"{_ACCOUNT_BASE}/",
-            }),
-            ("plain", {
-                "User-Agent": _USER_AGENT,
-                "Accept": _HTML_HEADERS["Accept"],
-                "Accept-Language": _HTML_HEADERS["Accept-Language"],
-                "Content-Type": "application/x-www-form-urlencoded",
-            }),
-            ("origin-full-referer", {
-                **_HTML_HEADERS, **navigation, "Origin": _ACCOUNT_BASE, "Referer": referer,
-            }),
-        ]
         for attempt in range(_SESSION_LAG_RETRIES):
             last_attempt = attempt == _SESSION_LAG_RETRIES - 1
-            variant, headers = variants[attempt % len(variants)]
-            # A browser's hand-off POST works without any cookies, so send it
-            # cookieless first; the portal's own cookies can make it fail.
-            cookieless = attempt % 2 == 0
             # A browser submits the form about a second after the smart
             # meter page loads; the token may not be usable before that.
             await asyncio.sleep(_HANDOFF_DELAY)
             try:
-                async with self._handoff_post(action, fields, headers, cookieless) as response:
-                    self._log_hops(f"Hand-off[{variant}{'/no-cookies' if cookieless else ''}]", response)
+                async with self._handoff_post(action, fields, headers) as response:
+                    self._log_hops("Hand-off", response)
                     if response.status in (401, 403):
                         raise MyTNBAuthError(
                             f"Smartliving hand-off rejected with status {response.status}"
@@ -415,16 +400,15 @@ class MyTNBClient:
                         continue
                     response.raise_for_status()
                     text = await response.text()
-                    _LOGGER.debug("Hand-off accepted with header set %s", variant)
+                    _LOGGER.debug("Hand-off accepted at %s", response.url.path)
                     break
             except MyTNBAuthError as err:
                 if last_attempt:
                     raise
                 _LOGGER.debug(
-                    "Hand-off attempt %d/%d with header set %s rejected: %s",
+                    "Hand-off attempt %d/%d rejected: %s",
                     attempt + 1,
                     _SESSION_LAG_RETRIES,
-                    variant,
                     err,
                 )
                 continue
@@ -437,39 +421,18 @@ class MyTNBClient:
 
     @contextlib.asynccontextmanager
     async def _handoff_post(
-        self, action: str, fields: dict[str, str], headers: dict[str, str], cookieless: bool
+        self, action: str, fields: dict[str, str], headers: dict[str, str]
     ):
-        """POST the hand-off form, optionally without sending any cookies.
-
-        Cookieless, the POST goes through a throwaway session; cookies it
-        receives are copied into the main jar and its redirect is followed
-        with the main session, so the smartliving session is kept.
-        """
-        if not cookieless:
-            async with self._session.post(
-                action, data=fields, headers=headers, allow_redirects=False
-            ) as first:
-                self._log_hops("Hand-off POST", first)
-                async with self._follow_handoff("Hand-off POST", first) as response:
-                    yield response
-            return
-        async with aiohttp.ClientSession(
-            cookie_jar=aiohttp.DummyCookieJar(), connector_owner=True
-        ) as bare:
-            async with bare.post(
-                action, data=fields, headers=headers, allow_redirects=False
-            ) as first:
-                self._session.cookie_jar.update_cookies(first.cookies, first.url)
-                self._log_hops("Hand-off (cookieless POST)", first)
-                async with self._follow_handoff(
-                    "Hand-off (cookieless POST)", first
-                ) as response:
-                    yield response
+        """POST the hand-off form and follow its redirects by hand."""
+        async with self._session.post(
+            action, data=fields, headers=headers, allow_redirects=False
+        ) as first:
+            self._log_hops("Hand-off POST", first)
+            async with self._follow_handoff(first) as response:
+                yield response
 
     @contextlib.asynccontextmanager
-    async def _follow_handoff(
-        self, name: str, first: aiohttp.ClientResponse
-    ):
+    async def _follow_handoff(self, first: aiohttp.ClientResponse):
         """Follow the hand-off POST's redirects by hand, logging every hop."""
         location = first.headers.get("Location")
         if first.status not in (301, 302, 303, 307, 308) or not location:
@@ -480,7 +443,7 @@ class MyTNBClient:
             async with self._session.get(
                 url, headers=_HTML_HEADERS, allow_redirects=False
             ) as response:
-                self._log_hops(f"{name} GET hop {hop}", response)
+                self._log_hops(f"Hand-off GET hop {hop}", response)
                 next_location = response.headers.get("Location")
                 if response.status in (301, 302, 303, 307, 308) and next_location:
                     url = response.url.join(yarl.URL(next_location))
