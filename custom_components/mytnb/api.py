@@ -23,6 +23,7 @@ would issue them, and has two quirks this client hides from callers:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import re
@@ -35,6 +36,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import aiohttp
+import yarl
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -377,12 +379,15 @@ class MyTNBClient:
         for attempt in range(_SESSION_LAG_RETRIES):
             last_attempt = attempt == _SESSION_LAG_RETRIES - 1
             variant, headers = variants[attempt % len(variants)]
+            # A browser's hand-off POST works without any cookies, so send it
+            # cookieless first; the portal's own cookies can make it fail.
+            cookieless = attempt % 2 == 0
             # A browser submits the form about a second after the smart
             # meter page loads; the token may not be usable before that.
             await asyncio.sleep(_HANDOFF_DELAY)
             try:
-                async with self._session.post(action, data=fields, headers=headers) as response:
-                    self._log_hops(f"Hand-off[{variant}]", response)
+                async with self._handoff_post(action, fields, headers, cookieless) as response:
+                    self._log_hops(f"Hand-off[{variant}{'/no-cookies' if cookieless else ''}]", response)
                     if response.status in (401, 403):
                         raise MyTNBAuthError(
                             f"Smartliving hand-off rejected with status {response.status}"
@@ -414,6 +419,36 @@ class MyTNBClient:
         if match := _SDPUDCID_RE.search(text):
             return match.group(1)
         return None
+
+    @contextlib.asynccontextmanager
+    async def _handoff_post(
+        self, action: str, fields: dict[str, str], headers: dict[str, str], cookieless: bool
+    ):
+        """POST the hand-off form, optionally without sending any cookies.
+
+        Cookieless, the POST goes through a throwaway session; cookies it
+        receives are copied into the main jar and its redirect is followed
+        with the main session, so the smartliving session is kept.
+        """
+        if not cookieless:
+            async with self._session.post(action, data=fields, headers=headers) as response:
+                yield response
+            return
+        async with aiohttp.ClientSession(
+            cookie_jar=aiohttp.DummyCookieJar(), connector_owner=True
+        ) as bare:
+            async with bare.post(
+                action, data=fields, headers=headers, allow_redirects=False
+            ) as first:
+                self._session.cookie_jar.update_cookies(first.cookies, first.url)
+                location = first.headers.get("Location")
+                if first.status in (301, 302, 303, 307, 308) and location:
+                    self._log_hops("Hand-off (cookieless POST)", first)
+                    target = first.url.join(yarl.URL(location))
+                    async with self._session.get(target, headers=_HTML_HEADERS) as response:
+                        yield response
+                    return
+                yield first
 
     def _log_hops(self, name: str, response: aiohttp.ClientResponse) -> None:
         """Debug-log each redirect hop: status, URL path and cookie *names*.
